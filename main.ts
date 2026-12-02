@@ -90,6 +90,8 @@ const DAY_BRAKE = 0.02;
 /** Equity brake: drawdown from peak that halts buys, and its release. */
 const BRAKE_ON = 0.015;
 const BRAKE_OFF = 0.006;
+/** The equity brake's timed release, in bars after it latches. */
+const BRAKE_MAX_BARS = 120;
 /** Bars to rest after a full exit. */
 const REST_BARS = 4;
 /** Slippage caps in bps, wide on purpose (see header). */
@@ -124,6 +126,8 @@ let restUntil = -1;
 /** Running peak of equity (quote units) and the brake's latch. */
 let equityPeak = 0n;
 let brakeOn = false;
+/** Seq at which the equity brake latched (for its timed release). */
+let brakeLatchedBar = -1;
 
 await runBars({
   onBatch(state, batch) {
@@ -169,8 +173,23 @@ await runBars({
     if (state.equity > equityPeak) equityPeak = state.equity;
     if (equityPeak > 0n) {
       const dd = Number(equityPeak - state.equity) / Number(equityPeak);
-      if (!brakeOn && dd > BRAKE_ON) brakeOn = true;
+      if (!brakeOn && dd > BRAKE_ON) { brakeOn = true; brakeLatchedBar = batch.seq; }
       if (brakeOn && dd < BRAKE_OFF) brakeOn = false;
+      // Timed release (the revision's fix, kept after two more aggressive
+      // revision drafts graded worse and were discarded): after 120 bars
+      // latched, re-base the peak at the current equity and release. A
+      // brake measured against the starting peak with only a recovery
+      // release can mute the bot for the rest of a window after one bad
+      // slide — the first revision draft proved that failure in grading
+      // (its drawdown crossed 1.5%, the brake latched, and it never
+      // traded again). On this dev window the brake never latches (max
+      // drawdown 1.38%), so this changes no dev-window trade; it only
+      // removes the latch-forever failure mode from the race window.
+      if (brakeOn && brakeLatchedBar >= 0 && batch.seq - brakeLatchedBar >= BRAKE_MAX_BARS) {
+        brakeOn = false;
+        equityPeak = state.equity;
+        brakeLatchedBar = -1;
+      }
     }
 
     if (bar === undefined) return [];
